@@ -10,6 +10,7 @@ def render_scenario1():
     import streamlit as st
     from pdf_report import build_assessment_pdf
     from scenario_engine import SCENARIO, ORDER, evaluate, summary
+    from attempt_store import record_event, save_report
     from new_investigation_engine import duration_text
 
     SCENARIO_META = {
@@ -24,10 +25,13 @@ def render_scenario1():
         ),
     }
 
-    student = "Guest"
-    st.title("A320 Avionics Fault Isolation Trainer")
-    st.caption("Scenario 001 · ATA 23 · Cabin loudspeaker audio fault | Educational simulation only")
-    st.warning("Training simulation, not an Airbus maintenance procedure. No physical-aircraft action is authorised by this app. Always use current approved aircraft-specific documentation in real maintenance.")
+    student = st.session_state.get("locked_student_id", "")
+    if not student:
+        st.error("Return to the opening screen and enter your Nilai University student ID before starting.")
+        return
+    from interface import banner
+    banner('S001 · ATA 23 · Communications', 'Cabin loudspeaker audio failure')
+    st.caption("Training only. All observations are simulated. Use approved aircraft-specific documentation for real maintenance.")
 
     if "stage" not in st.session_state:
         st.session_state.stage = ORDER[0]
@@ -36,11 +40,13 @@ def render_scenario1():
         st.session_state.await_continue = False
         st.session_state.started = datetime.now(timezone.utc).isoformat()
         st.session_state.completed = None
+        record_event("S001",student,st.session_state.started,st.session_state.started,"started")
     if "completed" not in st.session_state:  # compatibility with saved older sessions
         st.session_state.completed = None
 
     with st.sidebar:
         st.header("Session")
+        st.caption("Nilai University student ID: **" + student + "** (locked for this attempt)")
         st.caption("Elapsed time: " + duration_text(st.session_state.started, st.session_state.completed or datetime.now(timezone.utc).isoformat()))
         stats = summary(st.session_state.history)
         st.metric("Score", f"{stats['score']} / {stats['max_score']}")
@@ -48,6 +54,9 @@ def render_scenario1():
         st.progress(stats["completed"] / stats["total_stages"])
         st.caption(f"Completed stages: {stats['completed']} / {stats['total_stages']}")
         if st.button("Restart scenario", use_container_width=True):
+            if st.session_state.completed is None:
+                record_event("S001",student,st.session_state.started,datetime.now(timezone.utc).isoformat(),
+                             "restarted_unfinished",{"decisions":len(st.session_state.history)})
             for key in ("stage", "history", "last", "await_continue", "started", "completed"):
                 st.session_state.pop(key, None)
             st.rerun()
@@ -79,6 +88,8 @@ def render_scenario1():
                         "category": outcome["category"], "feedback": outcome["feedback"],
                     }
                     st.session_state.history.append(entry)
+                    record_event("S001",student,st.session_state.started,entry["timestamp_utc"],
+                                 "diagnostic_decision",entry)
                     st.session_state.last = outcome
                     st.session_state.await_continue = outcome["correct"]
                     st.rerun()
@@ -122,7 +133,16 @@ def render_scenario1():
             "completed_utc": st.session_state.completed, "metrics": results,
             "decisions": st.session_state.history,
         }
+        try:
+            newly_saved = save_report(report)
+            if newly_saved:
+                record_event("S001",student,st.session_state.started,st.session_state.completed,
+                             "completed",{"score":results["score"],"max_score":results["max_score"]})
+            st.caption("This completed attempt has been saved to the local results history. Your PDF, JSON and CSV downloads are still available.")
+        except Exception as exc:
+            st.warning(f"Could not save this attempt locally: {exc}. Download the report instead.")
         st.subheader("Download your assessment")
+        st.caption("The PDF is a readable report; JSON and CSV remain available. This completed attempt is also saved in the local database under the locked student ID.")
         st.download_button(
             "📄 Download Student Performance Report (PDF)",
             data=build_assessment_pdf(report),

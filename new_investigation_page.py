@@ -8,6 +8,7 @@ import streamlit as st
 from investigation_pdf import build_assessment_pdf
 from new_cases import CASES
 from new_investigation_engine import utc_now, checks_for, build_report, duration_text
+from attempt_store import record_event, save_report
 
 
 def _keys(case_id):
@@ -24,6 +25,10 @@ def _initialize(case_id, student):
     ):
         if keys[field] not in st.session_state:
             st.session_state[keys[field]] = value
+    if not st.session_state.get(f"{case_id.lower()}_start_logged", False):
+        record_event(case_id,student,st.session_state[keys["started"]],
+                     st.session_state[keys["started"]],"started")
+        st.session_state[f"{case_id.lower()}_start_logged"] = True
     return keys
 
 
@@ -33,7 +38,10 @@ def _session_duration(keys):
 
 
 def render_investigation(case_id):
-    student = "Guest"
+    student = st.session_state.get("locked_student_id", "")
+    if not student:
+        st.error("Return to the opening screen and enter your student ID.")
+        return
     case = CASES[case_id]
     keys = _initialize(case_id,student)
     checks = checks_for(case_id)
@@ -41,18 +49,22 @@ def render_investigation(case_id):
     completed = current[keys['completed']] is not None
     actions = current[keys['actions']]
 
-    st.title('A320 Avionics Fault Isolation Trainer')
-    st.caption(f"{case_id} · ATA {case['ata_chapter']} · {case['name']} | Independent synthetic educational case")
-    st.warning('Training only. All diagnostic observations are fictional. This is not an Airbus maintenance procedure or an approved tool for aircraft servicing.')
+    from interface import banner
+    banner(f"{case_id} · ATA {case['ata_chapter']} · Navigation", case['name'])
+    st.caption("Training only. All observations are simulated. Use approved aircraft-specific documentation for real maintenance.")
 
     with st.sidebar:
         st.header(f'{case_id} session')
+        st.caption("Nilai University student ID: **" + student + "** (locked for this attempt)")
         mode = st.radio('Mode', ['Guided Practice', 'Independent Assessment'],
                         key=keys['mode'], disabled=bool(actions) or completed,
                         help='In Guided Practice, educational interpretations are shown as you collect evidence. In Independent Assessment, explanations appear after final submission.')
         st.metric('Checks reviewed', len(actions))
         st.caption(f"Elapsed time: {_session_duration(keys)} (updates when you interact)")
         if st.button(f'Restart {case_id}', use_container_width=True, key=f'{case_id}_restart'):
+            if not completed:
+                record_event(case_id,student,current[keys['started']],utc_now(),
+                             'restarted_unfinished',{'checks':len(actions)})
             current.pop(f'{case_id.lower()}_start_logged',None)
             for field in ('actions', 'started', 'completed', 'diagnosis', 'reasoning', 'test'):
                 current.pop(keys[field], None)
@@ -62,39 +74,48 @@ def render_investigation(case_id):
     st.info(case['report'])
     st.write('**Task:** Choose useful checks, interpret the simulated evidence, then submit a final fault diagnosis with your reasoning. The underlying cause remains hidden until submission.')
 
+    workbench, evidence = st.columns([1, 1], gap='large') if not completed else (None, st.container())
     if not completed:
-        st.subheader('Diagnostic workbench')
-        completed_ids = {action['test_id'] for action in actions}
-        available = [c for c in checks if c['id'] not in completed_ids]
-        if available:
-            choices = {check['name']: check for check in available}
-            selected = st.selectbox('Choose one diagnostic check to run',
-                                    ['Select a check…'] + list(choices), key=keys['test'])
-            if st.button('Run simulated diagnostic check', type='primary', key=f'{case_id}_run'):
-                if selected not in choices:
-                    st.warning('Select a check to continue.')
-                else:
-                    check = choices[selected]
-                    entry = {
-                        'timestamp_utc': utc_now(),
-                        'test_id': check['id'], 'label': check['name'],
-                        'result': check['observation'], 'interpretation': check['explanation'],
-                        'classification': check['classification'],
-                        'evidence_points': check['evidence_points'],
-                    }
-                    actions.append(entry)
-                    st.rerun()
-        else:
-            st.info('All checks have been reviewed. Choose the most probable fault cause below.')
+        with workbench:
+            st.subheader('Diagnostic workbench')
+            completed_ids = {action['test_id'] for action in actions}
+            available = [c for c in checks if c['id'] not in completed_ids]
+            if available:
+                choices = {check['name']: check for check in available}
+                selected = st.selectbox('Choose one diagnostic check to run',
+                                        ['Select a check…'] + list(choices), key=keys['test'])
+                if st.button('Run simulated diagnostic check', type='primary', key=f'{case_id}_run'):
+                    if selected not in choices:
+                        st.warning('Select a check to continue.')
+                    else:
+                        check = choices[selected]
+                        entry = {
+                            'timestamp_utc': utc_now(),
+                            'test_id': check['id'], 'label': check['name'],
+                            'result': check['observation'], 'interpretation': check['explanation'],
+                            'classification': check['classification'],
+                            'evidence_points': check['evidence_points'],
+                        }
+                        actions.append(entry)
+                        record_event(case_id,student,current[keys['started']],entry['timestamp_utc'],
+                                     'diagnostic_check',entry)
+                        st.rerun()
+            else:
+                st.info('All checks have been reviewed. Choose the most probable fault cause below.')
 
-    if actions:
-        st.subheader('Evidence collected')
-        for i, action in enumerate(actions, 1):
-            with st.expander(f"{i}. {action['label']}", expanded=(i == len(actions))):
-                st.write('**Simulated observation:** ' + action['result'])
-                if mode == 'Guided Practice' or completed:
-                    st.caption('Educational interpretation: ' + action['interpretation'])
-        st.caption(f'{len(actions)} distinct checks recorded. No real aircraft testing was performed.')
+    with evidence:
+        if actions:
+            st.subheader('Evidence collected')
+            for i, action in enumerate(actions, 1):
+                with st.expander(f"{i}. {action['label']}", expanded=(i == len(actions))):
+                    st.write('**Simulated observation:** ' + action['result'])
+                    if mode == 'Guided Practice' or completed:
+                        st.caption('Educational interpretation: ' + action['interpretation'])
+            st.caption(f'{len(actions)} distinct checks recorded. No real aircraft testing was performed.')
+
+        elif not completed:
+            st.subheader('Evidence collected')
+            st.caption('Run a simulated check to see its observation here.')
 
     if not completed:
         st.subheader('Final diagnosis')
@@ -116,6 +137,8 @@ def render_investigation(case_id):
                 current[keys['diagnosis']] = diagnosis
                 current[keys['reasoning']] = reasoning.strip()
                 current[keys['completed']] = utc_now()
+                record_event(case_id,student,current[keys['started']],current[keys['completed']],
+                             'diagnosis_submitted',{'diagnosis':diagnosis,'reasoning':reasoning.strip()})
                 st.rerun()
         return
 
@@ -155,6 +178,14 @@ def render_investigation(case_id):
     if metric['score'] == 100:
         st.write('Strong performance in this fixed training case. Try Independent Assessment to check whether your reasoning transfers without guidance.')
 
+    try:
+        newly_saved = save_report(report)
+        if newly_saved:
+            record_event(case_id,student,current[keys["started"]],current[keys["completed"]],
+                         "completed",{"score":metric["score"],"max_score":100})
+        st.caption('Attempt saved in local student progress history. Exports remain available.')
+    except Exception as exc:
+        st.warning(f'Could not save this attempt locally: {exc}. Download your reports instead.')
 
     st.subheader('Download assessment and feedback')
     st.download_button('📄 Download Student Assessment (PDF)',
@@ -171,3 +202,4 @@ def render_investigation(case_id):
     writer.writerows(actions)
     st.download_button('Download evidence log (CSV)', data=out.getvalue(),
                        file_name=f'{case_id.lower()}_evidence.csv', mime='text/csv')
+    st.caption('This assessment and the recorded checks are saved locally against the locked Nilai University student ID.')
